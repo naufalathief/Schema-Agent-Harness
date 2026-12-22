@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -414,7 +415,29 @@ class MockProvider:
         return json.dumps(payload)
 
 
-def build_response_tiers(result: TaskExtractionResult) -> ResponseTiers:
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{10,}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"),
+    re.compile(r"(?i)\b(api[_-]?key|secret|token|password)\s*[:=]\s*\S+"),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub common API keys, bearer tokens, credentials, and email PII from text."""
+    redacted = text
+    for pattern in _SECRET_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def build_response_tiers(
+    result: TaskExtractionResult,
+    *,
+    repair_history: list[dict[str, Any]] | None = None,
+) -> ResponseTiers:
     """Derive L1/L2/L3 progressive-disclosure tiers from a validated extraction result."""
     priority_counts: dict[str, int] = {}
     total_hours = 0.0
@@ -443,6 +466,7 @@ def build_response_tiers(result: TaskExtractionResult) -> ResponseTiers:
         "tasks": [task.model_dump(mode="json") for task in result.tasks],
         "assumptions": list(result.assumptions),
         "open_questions": list(result.open_questions),
+        "repair_history": list(repair_history or []),
     }
 
     return ResponseTiers(l1=l1, l2=l2, l3=l3)
@@ -458,7 +482,7 @@ def format_compact_validation_errors(
     for err in exc.errors(include_url=False, include_input=False)[:max_errors]:
         loc_parts = err.get("loc", ())
         loc = ".".join(str(part) for part in loc_parts) if loc_parts else "<root>"
-        msg = str(err.get("msg", "validation error"))
+        msg = redact_secrets(str(err.get("msg", "validation error")))
         err_type = str(err.get("type", ""))
         lines.append(f"{loc}: {msg} ({err_type})" if err_type else f"{loc}: {msg}")
     return lines or ["<root>: invalid JSON payload"]
@@ -517,6 +541,7 @@ async def extract_with_repair(
     attempts = 0
     transport_retries = 0
     schema_repair_retries = 0
+    repair_history: list[dict[str, Any]] = []
 
     while True:
         remaining = deadline_at - clock_fn()
@@ -567,12 +592,20 @@ async def extract_with_repair(
                 attempts=attempts,
                 clock_fn=clock_fn,
             )
+            safe_reason = redact_secrets(str(transient_exc))
+            repair_history.append(
+                {
+                    "attempt": attempts,
+                    "kind": "transport",
+                    "reason": safe_reason,
+                }
+            )
             if on_retry is not None:
                 on_retry(
                     RetryContext(
                         attempt=attempts,
                         retry_kind="transport",
-                        reason=str(transient_exc),
+                        reason=safe_reason,
                         delay_seconds=delay,
                     )
                 )
@@ -599,12 +632,20 @@ async def extract_with_repair(
                 attempts=attempts,
                 clock_fn=clock_fn,
             )
+            safe_reason = redact_secrets(str(exc))
+            repair_history.append(
+                {
+                    "attempt": attempts,
+                    "kind": "transport",
+                    "reason": safe_reason,
+                }
+            )
             if on_retry is not None:
                 on_retry(
                     RetryContext(
                         attempt=attempts,
                         retry_kind="transport",
-                        reason=str(exc),
+                        reason=safe_reason,
                         delay_seconds=delay,
                     )
                 )
@@ -622,6 +663,13 @@ async def extract_with_repair(
                     attempts=attempts,
                 ) from exc
             schema_repair_retries += 1
+            repair_history.append(
+                {
+                    "attempt": attempts,
+                    "kind": "schema_repair",
+                    "errors": list(compact_errors),
+                }
+            )
             current_prompt = _build_repair_prompt(base_prompt, compact_errors)
             if on_retry is not None:
                 on_retry(
@@ -642,7 +690,7 @@ async def extract_with_repair(
             elapsed_ms=elapsed_ms,
             deadline_ms=int(deadline_seconds * 1000),
         )
-        tiers = build_response_tiers(validated)
+        tiers = build_response_tiers(validated, repair_history=repair_history)
         meta = ExtractionMeta(
             request_id=effective_request_id,
             provider=provider.provider_name,

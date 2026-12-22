@@ -121,10 +121,12 @@ class TaskExtractionResult(BaseModel):
     @model_validator(mode="after")
     def validate_task_graph(self) -> TaskExtractionResult:
         seen_ids: set[str] = set()
+        adjacency: dict[str, list[str]] = {}
         for task in self.tasks:
             if task.id in seen_ids:
                 raise ValueError(f"duplicate task id: '{task.id}'")
             seen_ids.add(task.id)
+            adjacency[task.id] = list(task.dependencies)
 
         for task in self.tasks:
             missing = [dep for dep in task.dependencies if dep not in seen_ids]
@@ -132,6 +134,25 @@ class TaskExtractionResult(BaseModel):
                 raise ValueError(
                     f"task '{task.id}' references unknown dependencies: {', '.join(missing)}"
                 )
+
+        # 3-color DFS (0=unvisited, 1=visiting, 2=visited) to reject circular dependencies.
+        state: dict[str, int] = {task_id: 0 for task_id in adjacency}
+
+        def _visit(node: str) -> None:
+            state[node] = 1
+            for dep in adjacency[node]:
+                if state[dep] == 1:
+                    raise ValueError(
+                        f"circular task dependency detected involving '{node}' and '{dep}'"
+                    )
+                if state[dep] == 0:
+                    _visit(dep)
+            state[node] = 2
+
+        for task_id in adjacency:
+            if state[task_id] == 0:
+                _visit(task_id)
+
         return self
 
 
