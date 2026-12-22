@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -11,6 +12,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from src import __version__
+from src.idempotency import (
+    IdempotencyConflictError,
+    SQLiteIdempotencyStore,
+    compute_request_hash,
+)
 from src.llm_client import (
     DeadlineExceededError,
     ExtractionClient,
@@ -51,6 +57,26 @@ async def get_extraction_client() -> AsyncIterator[ExtractionClient]:
         yield client
     finally:
         await client.aclose()
+
+
+def get_idempotency_store() -> SQLiteIdempotencyStore:
+    """FastAPI dependency returning the SQLite idempotency store configured via env."""
+    return SQLiteIdempotencyStore()
+
+
+@app.exception_handler(IdempotencyConflictError)
+async def handle_idempotency_conflict(
+    request: Request,
+    exc: IdempotencyConflictError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=409,
+        content={
+            "error": "idempotency_conflict",
+            "detail": str(exc),
+        },
+    )
 
 
 @app.exception_handler(SchemaRepairExhaustedError)
@@ -162,17 +188,47 @@ async def health() -> dict[str, Any]:
     }
 
 
+def _build_replayed_response(response_json: str) -> ExtractionResponse:
+    cached = ExtractionResponse.model_validate_json(response_json)
+    replayed_meta = cached.meta.model_copy(update={"idempotency_replayed": True})
+    return cached.model_copy(update={"meta": replayed_meta})
+
+
 @app.post("/extract", response_model=ExtractionResponse)
 async def extract_tasks(
     payload: ExtractionRequest,
     client: ExtractionClient = Depends(get_extraction_client),
+    store: SQLiteIdempotencyStore = Depends(get_idempotency_store),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> ExtractionResponse:
-    """Extract structured tasks from raw spec text using bounded retry and schema repair."""
-    effective_key = idempotency_key or payload.idempotency_key
+    """Extract structured tasks from raw spec text with optional SQLite idempotency."""
+    header_key = idempotency_key.strip() if idempotency_key is not None else None
+    header_key = header_key or None
+    request_hash: str | None = None
+
+    if header_key is not None:
+        request_hash = compute_request_hash(payload)
+        cached = await asyncio.to_thread(store.lookup, header_key, request_hash)
+        if cached is not None:
+            return _build_replayed_response(cached.response_json)
+
+    effective_key = header_key or payload.idempotency_key
     outcome = await client.extract(payload, request_id=effective_key)
-    return ExtractionResponse(
+    response = ExtractionResponse(
         status="ok",
         result=outcome.result,
         meta=outcome.meta,
     )
+
+    if header_key is not None and request_hash is not None:
+        saved_record, raced_replay = await asyncio.to_thread(
+            store.save,
+            idempotency_key=header_key,
+            request_hash=request_hash,
+            status_code=200,
+            response_json=response.model_dump_json(),
+        )
+        if raced_replay:
+            return _build_replayed_response(saved_record.response_json)
+
+    return response

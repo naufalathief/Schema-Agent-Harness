@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -437,8 +438,12 @@ def test_endpoint_maps_401_to_502_and_deadline_to_504() -> None:
     asyncio.run(run())
 
 
-def test_mock_mode_true_uses_mock_provider_via_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mock_mode_true_uses_mock_provider_via_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     monkeypatch.setenv("MOCK_MODE", "true")
+    monkeypatch.setenv("IDEMPOTENCY_DB_PATH", str(tmp_path / "mock-idempotency.db"))
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
