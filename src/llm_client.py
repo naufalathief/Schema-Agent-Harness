@@ -127,6 +127,7 @@ class ExtractionMeta(BaseModel):
     provider: str = Field(..., min_length=1)
     model: str = Field(..., min_length=1)
     mock_mode: bool = False
+    idempotency_replayed: bool = False
     telemetry: ExtractionTelemetry
     tiers: ResponseTiers
 
