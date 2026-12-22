@@ -1,24 +1,41 @@
-"""Minimal FastAPI application exposing health and structured extraction stub endpoints."""
+"""FastAPI application exposing health and structured LLM task extraction endpoints."""
 
 from __future__ import annotations
 
-from uuid import uuid4
+from collections.abc import AsyncIterator
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header
+from fastapi import Depends, FastAPI, Header, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from src import __version__
-from src.llm_client import LLMSettings
-from src.schemas import (
-    ExtractedTask,
-    ExtractionRequest,
-    ExtractionResponse,
-    TaskCategory,
-    TaskExtractionResult,
-    TaskPriority,
+from src.llm_client import (
+    DeadlineExceededError,
+    ExtractionClient,
+    ExtractionMeta,
+    LLMClientError,
+    LLMSettings,
+    MissingConfigError,
+    SchemaRepairExhaustedError,
+    UpstreamAuthError,
+    UpstreamTransientError,
 )
+from src.schemas import ExtractionRequest, TaskExtractionResult
 
 load_dotenv()
+
+
+class ExtractionResponse(BaseModel):
+    """API response envelope returning validated extraction result and tiered metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok"] = "ok"
+    result: TaskExtractionResult
+    meta: ExtractionMeta
+
 
 app = FastAPI(
     title="schema-agent-harness",
@@ -27,64 +44,135 @@ app = FastAPI(
 )
 
 
+async def get_extraction_client() -> AsyncIterator[ExtractionClient]:
+    """FastAPI dependency constructing and cleanly closing an `ExtractionClient`."""
+    client = ExtractionClient.from_env()
+    try:
+        yield client
+    finally:
+        await client.aclose()
+
+
+@app.exception_handler(SchemaRepairExhaustedError)
+async def handle_schema_repair_exhausted(
+    request: Request,
+    exc: SchemaRepairExhaustedError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": "schema_repair_exhausted",
+            "detail": str(exc),
+            "validation_errors": exc.validation_errors,
+            "attempts": exc.attempts,
+        },
+    )
+
+
+@app.exception_handler(DeadlineExceededError)
+async def handle_deadline_exceeded(
+    request: Request,
+    exc: DeadlineExceededError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=504,
+        content={
+            "error": "deadline_exceeded",
+            "detail": str(exc),
+            "deadline_seconds": exc.deadline_seconds,
+            "attempts": exc.attempts,
+        },
+    )
+
+
+@app.exception_handler(UpstreamAuthError)
+async def handle_upstream_auth_error(
+    request: Request,
+    exc: UpstreamAuthError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "upstream_auth_error",
+            "detail": str(exc),
+        },
+    )
+
+
+@app.exception_handler(UpstreamTransientError)
+async def handle_upstream_transient_error(
+    request: Request,
+    exc: UpstreamTransientError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "upstream_transient_error",
+            "detail": str(exc),
+            "attempts": exc.attempts,
+        },
+    )
+
+
+@app.exception_handler(MissingConfigError)
+async def handle_missing_config_error(
+    request: Request,
+    exc: MissingConfigError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "missing_config",
+            "detail": str(exc),
+        },
+    )
+
+
+@app.exception_handler(LLMClientError)
+async def handle_llm_client_error(
+    request: Request,
+    exc: LLMClientError,
+) -> JSONResponse:
+    del request
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "llm_client_error",
+            "detail": str(exc),
+        },
+    )
+
+
 @app.get("/health")
-async def health() -> dict[str, str]:
-    """Liveness check reporting configured provider and model metadata."""
+async def health() -> dict[str, Any]:
+    """Liveness check reporting configured provider and model metadata (never secrets)."""
     settings = LLMSettings.from_env()
     return {
         "status": "ok",
         "service": "schema-agent-harness",
         "version": __version__,
-        "provider": settings.provider,
+        "provider": "mock" if settings.mock_mode else settings.provider,
         "model": settings.model,
+        "mock_mode": settings.mock_mode,
     }
 
 
 @app.post("/extract", response_model=ExtractionResponse)
 async def extract_tasks(
     payload: ExtractionRequest,
+    client: ExtractionClient = Depends(get_extraction_client),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> ExtractionResponse:
-    """Stub endpoint demonstrating strict Pydantic v2 input/output contracts.
-
-    Replace the stubbed result below with `LLMClient.complete_json(...)` once a
-    provider adapter and idempotency store are wired in.
-    """
-    settings = LLMSettings.from_env()
-    effective_key = idempotency_key or payload.idempotency_key or f"req-{uuid4().hex[:12]}"
-    snippet = payload.spec_text.splitlines()[0][:120]
-
-    stub_result = TaskExtractionResult(
-        summary=f"Stub extraction generated for specification: {snippet}",
-        tasks=[
-            ExtractedTask(
-                id="TASK-001",
-                title="Implement LLM-backed spec extraction",
-                description=(
-                    "Replace the /extract stub with a live LLMClient.complete_json call "
-                    "validated against TaskExtractionResult."
-                ),
-                priority=TaskPriority.HIGH,
-                category=TaskCategory.BACKEND,
-                acceptance_criteria=[
-                    "Returns a validated TaskExtractionResult for arbitrary spec input",
-                    "Applies bounded retries on transport and schema validation errors",
-                ],
-                estimated_hours=4.0,
-            )
-        ],
-        assumptions=[
-            "Stub response returned without calling an external LLM provider.",
-        ],
-        open_questions=[
-            "Which LLM provider and model should be used for production extraction?",
-        ],
-    )
-
+    """Extract structured tasks from raw spec text using bounded retry and schema repair."""
+    effective_key = idempotency_key or payload.idempotency_key
+    outcome = await client.extract(payload, request_id=effective_key)
     return ExtractionResponse(
-        request_id=effective_key,
-        status="stub",
-        provider=settings.provider,
-        model=settings.model,
-        result=stub_result,
+        status="ok",
+        result=outcome.result,
+        meta=outcome.meta,
     )

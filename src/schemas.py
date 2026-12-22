@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -158,15 +157,3 @@ class ExtractionRequest(BaseModel):
         max_length=128,
         description="Optional caller-supplied idempotency key for safe retries.",
     )
-
-
-class ExtractionResponse(BaseModel):
-    """API response envelope wrapping the validated extraction result."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    request_id: str = Field(..., min_length=1)
-    status: Literal["ok", "stub"]
-    provider: str = Field(..., min_length=1)
-    model: str = Field(..., min_length=1)
-    result: TaskExtractionResult
