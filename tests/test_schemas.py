@@ -7,10 +7,10 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from src.main import ExtractionResponse
 from src.schemas import (
     ExtractedTask,
     ExtractionRequest,
-    ExtractionResponse,
     TaskCategory,
     TaskExtractionResult,
     TaskPriority,
@@ -173,17 +173,43 @@ class TestApiContracts:
 
         resp = ExtractionResponse.model_validate(
             {
-                "request_id": req.idempotency_key,
-                "status": "stub",
-                "provider": "ollama",
-                "model": "llama3.1",
+                "status": "ok",
                 "result": {
                     "summary": "Billing export CSV endpoint with retryable worker.",
                     "tasks": [_valid_task_payload()],
                 },
+                "meta": {
+                    "request_id": req.idempotency_key,
+                    "provider": "gemini",
+                    "model": "gemini-2.5-flash",
+                    "mock_mode": False,
+                    "telemetry": {
+                        "attempts": 1,
+                        "transport_retries": 0,
+                        "schema_repair_retries": 0,
+                        "elapsed_ms": 120,
+                        "deadline_ms": 15000,
+                    },
+                    "tiers": {
+                        "l1": "Billing export CSV endpoint with retryable worker. (1 task(s); high=1)",
+                        "l2": ["[HIGH] TASK-001: Build webhook signature verification (backend)"],
+                        "l3": {
+                            "summary": "Billing export CSV endpoint with retryable worker.",
+                            "task_count": 1,
+                            "total_estimated_hours": 3.5,
+                            "dependency_graph": {"TASK-001": []},
+                            "tasks": [_valid_task_payload()],
+                            "assumptions": [],
+                            "open_questions": [],
+                        },
+                    },
+                },
             }
         )
-        assert resp.status == "stub"
+        assert resp.status == "ok"
+        assert resp.meta.tiers.l1
+        assert len(resp.meta.tiers.l2) == 1
+        assert resp.meta.tiers.l3["task_count"] == 1
 
     def test_rejects_invalid_extraction_request(self) -> None:
         with pytest.raises(ValidationError):
